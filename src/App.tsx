@@ -205,6 +205,9 @@ export default function App() {
           acknowledgedMissingFiles.current.delete(doc.id);
           const current = useDocumentStore.getState().documents.get(doc.id);
           if (!current || current.lastKnownModifiedAt === undefined) continue;
+          // A save may finish while metadata is being fetched. Ignore a result
+          // read against the previous saved version of this document.
+          if (current.path !== doc.path || current.lastKnownModifiedAt !== doc.lastKnownModifiedAt || current.fileSize !== doc.fileSize) continue;
           if (metadata.isReadonly !== current.isReadonly) {
             updateFileMetadata(current.id, metadata.lastModifiedAt, metadata.fileSize, metadata.isReadonly);
             setStatusMessage(metadata.isReadonly ? `文件已变为只读: ${current.title}` : `文件已恢复可写: ${current.title}`);

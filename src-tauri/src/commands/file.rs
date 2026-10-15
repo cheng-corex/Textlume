@@ -58,6 +58,7 @@ pub fn add_recent_file(file_path: String) -> Result<Vec<String>, String> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileInfo {
     pub content: String,
     pub path: String,
@@ -70,6 +71,7 @@ pub struct FileInfo {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileMetadata {
     pub last_modified_at: u64,
     pub file_size: u64,
@@ -86,6 +88,7 @@ pub struct SavePayload {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveResult {
     pub last_modified_at: u64,
     pub file_size: u64,
@@ -478,7 +481,38 @@ mod tests {
         let result = save_file(payload).expect("save should succeed");
         assert_eq!(std::fs::read(&path).expect("file should exist"), b"a\r\nb");
         assert_eq!(result.file_size, 4);
+        let second_result = save_file(SavePayload {
+            path: path.to_string_lossy().into_owned(),
+            content: "updated".to_string(),
+            encoding: "utf-8".to_string(),
+            line_ending: "LF".to_string(),
+        }).expect("saving the same file again should succeed");
+        assert_eq!(std::fs::read(&path).expect("updated file should exist"), b"updated");
+        assert_eq!(second_result.file_size, 7);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_response_fields_match_frontend_contract() {
+        let save = serde_json::to_value(SaveResult { last_modified_at: 123, file_size: 4 }).unwrap();
+        assert_eq!(save["lastModifiedAt"], 123);
+        assert_eq!(save["fileSize"], 4);
+
+        let metadata = serde_json::to_value(FileMetadata { last_modified_at: 123, file_size: 4, is_readonly: false }).unwrap();
+        assert_eq!(metadata["lastModifiedAt"], 123);
+        assert_eq!(metadata["fileSize"], 4);
+        assert_eq!(metadata["isReadonly"], false);
+
+        let file = serde_json::to_value(FileInfo {
+            content: String::new(), path: String::new(), encoding: "utf-8".to_string(),
+            line_ending: "LF".to_string(), file_size: 4, language_id: "plaintext".to_string(),
+            last_modified_at: 123, is_readonly: false,
+        }).unwrap();
+        assert_eq!(file["lineEnding"], "LF");
+        assert_eq!(file["fileSize"], 4);
+        assert_eq!(file["languageId"], "plaintext");
+        assert_eq!(file["lastModifiedAt"], 123);
+        assert_eq!(file["isReadonly"], false);
     }
 }
 

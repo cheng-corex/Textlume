@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useMemo, useCallback } from "react";
 import { EditorView, keymap, placeholder, lineNumbers, highlightActiveLineGutter, rectangularSelection, scrollPastEnd } from "@codemirror/view";
 import { Annotation, EditorState, Compartment, type ChangeSpec, type Extension } from "@codemirror/state";
-import { defaultKeymap, history, historyKeymap, addCursorAbove, addCursorBelow } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, addCursorAbove, addCursorBelow, deleteLine } from "@codemirror/commands";
 import { bracketMatching, indentOnInput, foldGutter, indentUnit, defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { closeBrackets, closeBracketsKeymap, completionKeymap, autocompletion, completeAnyWord, completeFromList, snippetCompletion } from "@codemirror/autocomplete";
 import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
@@ -454,6 +454,7 @@ function HelpModal({ onClose }: { onClose: () => void }) {
             { keys: "Ctrl+N", desc: "新建文件" },
             { keys: "Ctrl+O", desc: "打开文件" },
             { keys: "Ctrl+S", desc: "保存文件" },
+            { keys: "Ctrl+D", desc: "删除编辑器中的整行" },
             { keys: "Ctrl+W", desc: "关闭当前标签" },
             { keys: "Ctrl+B", desc: "切换侧边栏" },
             { keys: "Ctrl+F", desc: "当前文件内查找" },
@@ -785,10 +786,11 @@ function FileTreeComp() {
   const treeRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      // 仅在有根目录且不在输入框内时响应（不依赖焦点，因为树节点 div 不可聚焦）
-      if (!root) return;
-      const tag = (document.activeElement?.tagName ?? "").toLowerCase();
-      if (tag === "input" || tag === "textarea") return;
+      // File operations belong to the tree only. CodeMirror's editable area is
+      // a div, so excluding inputs alone also intercepts editor copy/paste.
+      if (!root || !treeRef.current?.contains(e.target as Node)) return;
+      const target = e.target as HTMLElement;
+      if (target.closest("input, textarea, [contenteditable='true']")) return;
 
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key === "c" && !e.shiftKey) {
@@ -874,6 +876,9 @@ function FileTreeComp() {
 
   return (
     <div ref={treeRef} tabIndex={0} className="py-0.5 text-[13px] h-full outline-none"
+      onMouseDown={(e) => {
+        if (e.button === 0 && !(e.target as HTMLElement).closest("input, textarea, button, [contenteditable='true']")) e.currentTarget.focus();
+      }}
       onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "move"; setIsRootDragOver(true); }}
       onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setIsRootDragOver(false); }}
       onDrop={handleRootDrop}
@@ -1562,7 +1567,10 @@ function EditorInstance({ docId, onContextMenu }: { docId: string; onContextMenu
         ...(doc.mode !== "large-readonly" ? [history()] : []),
         indentOnInput(), indentUnit.of(settings.insertSpaces ? " ".repeat(settings.tabSize) : "\t"),
         ...(settings.wordWrap ? [EditorView.lineWrapping] : []),
-        keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, ...closeBracketsKeymap, ...completionKeymap]),
+        keymap.of([
+          { key: "Ctrl-d", run: (view) => view.state.facet(EditorView.editable) ? deleteLine(view) : true },
+          ...defaultKeymap, ...historyKeymap, ...searchKeymap, ...closeBracketsKeymap, ...completionKeymap,
+        ]),
         ...(!large ? [autocompletion({ override: [completeFromList(snippetList(doc.languageId)), completeAnyWord] })] : []),
         keymap.of([
           { key: "Ctrl-Alt-ArrowUp", run: addCursorAbove },

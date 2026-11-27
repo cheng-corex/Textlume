@@ -133,6 +133,7 @@ fn guess_language(path: &str) -> &'static str {
         "toml" => "toml",
         "dockerfile" => "dockerfile",
         "csv" => "csv",
+        "vcf" => "vcard",
         "log" => "log",
         "diff" | "patch" => "diff",
         _ => "plaintext",
@@ -140,48 +141,71 @@ fn guess_language(path: &str) -> &'static str {
 }
 
 /// Detect line ending from content
-fn detect_line_ending(content: &[u8]) -> String {
-    if content.contains(&b'\r') {
-        // Check for CRLF
-        if content.windows(2).any(|w| w == [b'\r', b'\n']) {
-            "CRLF".to_string()
-        } else {
-            "CR".to_string()
-        }
+fn detect_line_ending(content: &str) -> &'static str {
+    if content.contains("\r\n") {
+        "CRLF"
+    } else if content.contains('\r') {
+        "CR"
     } else {
-        "LF".to_string()
+        "LF"
     }
 }
 
-/// Detect encoding and decode content
-fn decode_content(bytes: &[u8]) -> (String, String) {
-    // Check BOM
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        // UTF-8 BOM
-        let (text, _, _) = encoding_rs::UTF_8.decode(&bytes[3..]);
-        (text.into_owned(), "utf-8-bom".to_string())
-    } else if bytes.starts_with(&[0xFF, 0xFE]) {
-        let (text, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
-        (text.into_owned(), "utf-16le".to_string())
-    } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        let (text, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
-        (text.into_owned(), "utf-16be".to_string())
+fn normalize_line_endings(content: &str) -> std::borrow::Cow<'_, str> {
+    if content.contains('\r') {
+        content.replace("\r\n", "\n").replace('\r', "\n").into()
     } else {
-        // Try UTF-8 first, then GBK
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            (text.to_owned(), "utf-8".to_string())
-        } else {
-            // Try GBK
-            let (text, _, had_errors) = encoding_rs::GBK.decode(bytes);
-            if had_errors {
-                // Fall back to Latin-1
-                let (text, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
-                (text.into_owned(), "latin1".to_string())
-            } else {
-                (text.into_owned(), "gbk".to_string())
-            }
+        content.into()
+    }
+}
+
+fn detect_bomless_utf16(bytes: &[u8]) -> Option<(&'static encoding_rs::Encoding, &'static str)> {
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    // ASCII text in UTF-16 has a zero byte consistently on the high-byte side.
+    // Require several aligned units before overriding the normal UTF-8 fallback.
+    let ascii_text = |byte: u8| matches!(byte, b'\t' | b'\r' | b'\n' | b' '..=b'~');
+    let mut le = 0;
+    let mut be = 0;
+    for pair in bytes.chunks_exact(2).take(512) {
+        le += usize::from(pair[1] == 0 && ascii_text(pair[0]));
+        be += usize::from(pair[0] == 0 && ascii_text(pair[1]));
+    }
+    if le >= 4 && le > 4 * be {
+        Some((encoding_rs::UTF_16LE, "utf-16le-no-bom"))
+    } else if be >= 4 && be > 4 * le {
+        Some((encoding_rs::UTF_16BE, "utf-16be-no-bom"))
+    } else {
+        None
+    }
+}
+
+fn decode_content(bytes: &[u8]) -> (String, String) {
+    for (bom, decoder, id) in [
+        (b"\xEF\xBB\xBF".as_slice(), encoding_rs::UTF_8, "utf-8-bom"),
+        (b"\xFF\xFE".as_slice(), encoding_rs::UTF_16LE, "utf-16le-bom"),
+        (b"\xFE\xFF".as_slice(), encoding_rs::UTF_16BE, "utf-16be-bom"),
+    ] {
+        if let Some(content) = bytes.strip_prefix(bom) {
+            let (text, _) = decoder.decode_without_bom_handling(content);
+            return (text.into_owned(), id.to_owned());
         }
     }
+    if let Some((decoder, id)) = detect_bomless_utf16(bytes) {
+        if let Some(text) = decoder.decode_without_bom_handling_and_without_replacement(bytes) {
+            return (text.into_owned(), id.to_owned());
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (text.to_owned(), "utf-8".to_owned());
+    }
+    let (text, had_errors) = encoding_rs::GBK.decode_without_bom_handling(bytes);
+    if !had_errors {
+        return (text.into_owned(), "gbk".to_owned());
+    }
+    let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes);
+    (text.into_owned(), "latin1".to_owned())
 }
 
 #[tauri::command]
@@ -198,9 +222,9 @@ pub fn open_file(path: String) -> Result<FileInfo, String> {
 
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let (content, encoding) = decode_content(&bytes);
-    let line_ending = detect_line_ending(&bytes);
+    let line_ending = detect_line_ending(&content).to_owned();
     // Normalize content to LF so CodeMirror doesn't treat line-ending conversion as a change
-    let content = content.replace("\r\n", "\n").replace('\r', "\n");
+    let content = normalize_line_endings(&content).into_owned();
     let language_id = guess_language(&path);
 
     let last_modified_at = metadata
@@ -222,89 +246,62 @@ pub fn open_file(path: String) -> Result<FileInfo, String> {
     })
 }
 
+fn encode_content(content: &str, encoding: &str) -> Result<Vec<u8>, String> {
+    let bytes = match encoding {
+        "utf-8-bom" => {
+            [b"\xEF\xBB\xBF".as_slice(), content.as_bytes()].concat()
+        }
+        "utf-16le" | "utf-16le-bom" | "utf-16le-no-bom" => {
+            let bom = (encoding != "utf-16le-no-bom").then_some(0xFEFF);
+            bom.into_iter().chain(content.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+        }
+        "utf-16be" | "utf-16be-bom" | "utf-16be-no-bom" => {
+            let bom = (encoding != "utf-16be-no-bom").then_some(0xFEFF);
+            bom.into_iter().chain(content.encode_utf16()).flat_map(u16::to_be_bytes).collect()
+        }
+        "gbk" | "latin1" => {
+            let encoder = if encoding == "gbk" { encoding_rs::GBK } else { encoding_rs::WINDOWS_1252 };
+            let (encoded, _, had_errors) = encoder.encode(content);
+            if had_errors {
+                return Err(format!("当前编码 {} 无法保存部分字符，请选择 Unicode 编码", encoding));
+            }
+            encoded.into_owned()
+        }
+        _ => content.as_bytes().to_vec(),
+    };
+    Ok(bytes)
+}
+
 #[tauri::command]
 pub fn save_file(payload: SavePayload) -> Result<SaveResult, String> {
-    // Encode content based on the specified encoding
-    let bytes: Vec<u8> = match payload.encoding.as_str() {
-        "utf-8-bom" => {
-            let mut bom = vec![0xEF, 0xBB, 0xBF];
-            let (encoded, _, _) = encoding_rs::UTF_8.encode(&payload.content);
-            bom.extend_from_slice(&encoded);
-            bom
-        }
-        "utf-16le" => {
-            let (encoded, _, _) = encoding_rs::UTF_16LE.encode(&payload.content);
-            encoded.into_owned()
-        }
-        "utf-16be" => {
-            let (encoded, _, _) = encoding_rs::UTF_16BE.encode(&payload.content);
-            encoded.into_owned()
-        }
-        "gbk" => {
-            let (encoded, _, _) = encoding_rs::GBK.encode(&payload.content);
-            encoded.into_owned()
-        }
-        "latin1" => {
-            let (encoded, _, _) = encoding_rs::WINDOWS_1252.encode(&payload.content);
-            encoded.into_owned()
-        }
-        _ => {
-            // Default UTF-8
-            let (encoded, _, _) = encoding_rs::UTF_8.encode(&payload.content);
-            encoded.into_owned()
-        }
+    let normalized = normalize_line_endings(&payload.content);
+    let content = match payload.line_ending.as_str() {
+        "CRLF" => normalized.replace('\n', "\r\n").into(),
+        "CR" => normalized.replace('\n', "\r").into(),
+        _ => normalized,
     };
+    let final_bytes = encode_content(&content, &payload.encoding)?;
 
-    // Apply line ending conversion
-    let final_bytes: Vec<u8> = if payload.line_ending == "CRLF" {
-        // Replace LF with CRLF, but avoid double CRLF
-        let mut result = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\n' {
-                if i == 0 || bytes[i - 1] != b'\r' {
-                    result.push(b'\r');
-                }
-                result.push(b'\n');
-            } else if bytes[i] == b'\r' {
-                result.push(b'\r');
-                // Skip next \n if present, it will be added above
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 1;
-                }
-                result.push(b'\n');
-            } else {
-                result.push(bytes[i]);
-            }
-            i += 1;
+    let path = Path::new(&payload.path);
+    let existing_metadata = fs::metadata(path).ok();
+    let same_bytes = existing_metadata.as_ref().is_some_and(|metadata| {
+        metadata.len() == final_bytes.len() as u64
+            && fs::read(path).is_ok_and(|existing| existing == final_bytes)
+    });
+    if !same_bytes {
+        // Write next to the target so the rename can replace it atomically.
+        let temp_path = session_temp_path(path);
+        let mut temp = OpenOptions::new().write(true).create_new(true).open(&temp_path)
+            .map_err(|e| format!("保存失败: {}", e))?;
+        let written = temp.write_all(&final_bytes);
+        drop(temp);
+        if let Err(error) = written.and_then(|()| fs::rename(&temp_path, path)) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("保存失败: {}", error));
         }
-        result
-    } else if payload.line_ending == "CR" {
-        bytes.iter().map(|&b| if b == b'\n' { b'\r' } else { b }).collect()
-    } else {
-        // LF: replace CRLF and CR with LF
-        let mut result = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\r' {
-                result.push(b'\n');
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 1;
-                }
-            } else {
-                result.push(bytes[i]);
-            }
-            i += 1;
-        }
-        result
-    };
+    }
 
-    // Write to temp file first, then atomically replace
-    let temp_path = format!("{}.textlume.tmp", payload.path);
-    std::fs::write(&temp_path, &final_bytes).map_err(|e| format!("保存失败: {}", e))?;
-    std::fs::rename(&temp_path, &payload.path).map_err(|e| format!("保存失败: {}", e))?;
-
-    let saved_metadata = std::fs::metadata(&payload.path).map_err(|e| format!("保存失败: {}", e))?;
+    let saved_metadata = fs::metadata(path).map_err(|e| format!("保存失败: {}", e))?;
     let last_modified_at = saved_metadata
         .modified()
         .ok()
@@ -450,16 +447,18 @@ mod tests {
 
     #[test]
     fn detects_line_endings() {
-        assert_eq!(detect_line_ending(b"a\nb"), "LF");
-        assert_eq!(detect_line_ending(b"a\r\nb"), "CRLF");
-        assert_eq!(detect_line_ending(b"a\rb"), "CR");
+        assert_eq!(detect_line_ending("a\nb"), "LF");
+        assert_eq!(detect_line_ending("a\r\nb"), "CRLF");
+        assert_eq!(detect_line_ending("a\rb"), "CR");
     }
 
     #[test]
     fn decodes_bom_and_utf8() {
         assert_eq!(decode_content(b"hello"), ("hello".to_string(), "utf-8".to_string()));
         assert_eq!(decode_content(&[0xEF, 0xBB, 0xBF, b'h']), ("h".to_string(), "utf-8-bom".to_string()));
-        assert_eq!(decode_content(&[0xFF, 0xFE, b'h', 0]), ("h".to_string(), "utf-16le".to_string()));
+        assert_eq!(decode_content(b"\xFF\xFEh\x00"), ("h".to_string(), "utf-16le-bom".to_string()));
+        assert_eq!(decode_content(b"\xFE\xFF\x00h"), ("h".to_string(), "utf-16be-bom".to_string()));
+        assert_eq!(decode_content(b"\xEF\xBB\xBF\xEF\xBB\xBF"), ("\u{feff}".to_owned(), "utf-8-bom".to_owned()));
     }
 
     #[test]
@@ -467,6 +466,123 @@ mod tests {
         assert_eq!(guess_language("app.tsx"), "tsx");
         assert_eq!(guess_language("README.MD"), "markdown");
         assert_eq!(guess_language("unknown.custom"), "plaintext");
+    }
+
+    #[test]
+    fn detects_vcard_after_renaming() {
+        let original = session_temp_path(&std::env::temp_dir().join("textlume-vcard"));
+        let path_in = |path: &Path| path.to_string_lossy().into_owned();
+        fs::write(&original, "BEGIN:VCARD\nVERSION:4.0\nFN:Jane Doe\nEND:VCARD\n").unwrap();
+        assert_eq!(open_file(path_in(&original)).unwrap().language_id, "plaintext");
+        let renamed_name = original.with_extension("VCF");
+        let renamed = rename_file(
+            path_in(&original),
+            renamed_name.file_name().unwrap().to_string_lossy().into_owned(),
+        ).unwrap();
+        assert_eq!(open_file(renamed.clone()).unwrap().language_id, "vcard");
+        assert_eq!(guess_language("contact.vcf"), "vcard");
+        assert_eq!(guess_language("vcf"), "plaintext");
+        assert_eq!(guess_language(".vcf"), "plaintext");
+        assert_eq!(guess_language("contact.vcf.bak"), "plaintext");
+        fs::remove_file(renamed).unwrap();
+    }
+
+    #[test]
+    fn opens_and_saves_vcard_samples_without_rewriting_fields() {
+        const V21: &str = "BEGIN:VCARD\nVERSION:2.1\nN;CHARSET=GBK;ENCODING=QUOTED-PRINTABLE:=D5=C5;=C8=FD;;;\nFN:张三\nTEL;CELL:+86-10-5550-0101\nEND:VCARD\n";
+        const V30: &str = "BEGIN:VCARD\nVERSION:3.0\nN:Doe;Jane;;;\nFN:Jane Doe\nTEL;TYPE=HOME:+1-202-555-0142\nitem1.TEL;TYPE=CELL:+1-202-555-0143\nEMAIL:jane@example.test\nADR:;;123 Main St;Example City;;;US\nNOTE:First line\\nSecond line: with a comma\\, and a semicolon\\;\n folded continuation\nX-ORIGIN:Legacy\nEND:VCARD\n";
+        const V40: &str = "BEGIN:VCARD\nVERSION:4.0\nFN:李雷\nTEL;VALUE=uri:tel:+86-10-5550-0102\nURL:https://example.test:8443/contact\nNOTE:会议 😀\n\t续行\nEND:VCARD\n";
+        let multiple = format!("{V30}{V40}");
+        let cases = [
+            (multiple.as_str(), "utf-8"),
+            (multiple.as_str(), "utf-8-bom"),
+            (V21, "gbk"),
+            (multiple.as_str(), "utf-16le-bom"),
+            (multiple.as_str(), "utf-16be-bom"),
+            (multiple.as_str(), "utf-16le-no-bom"),
+            (multiple.as_str(), "utf-16be-no-bom"),
+        ];
+        for (content, encoding) in cases {
+            for (line_ending, separator) in [("LF", "\n"), ("CRLF", "\r\n"), ("CR", "\r")] {
+                let fixture = |content: &str| -> Vec<u8> {
+                let raw = content.replace('\n', separator);
+                match encoding {
+                    "utf-8-bom" => [b"\xEF\xBB\xBF".as_slice(), raw.as_bytes()].concat(),
+                    "gbk" => {
+                        let (before, after) = raw.split_once("张三").unwrap();
+                        [before.as_bytes(), b"\xD5\xC5\xC8\xFD", after.as_bytes()].concat()
+                    }
+                    "utf-16le-bom" | "utf-16le-no-bom" => {
+                        let prefix: &[u8] = if encoding == "utf-16le-bom" { b"\xFF\xFE" } else { b"" };
+                        prefix.iter().copied().chain(raw.encode_utf16().flat_map(u16::to_le_bytes)).collect()
+                    }
+                    "utf-16be-bom" | "utf-16be-no-bom" => {
+                        let prefix: &[u8] = if encoding == "utf-16be-bom" { b"\xFE\xFF" } else { b"" };
+                        prefix.iter().copied().chain(raw.encode_utf16().flat_map(u16::to_be_bytes)).collect()
+                    }
+                    _ => raw.into_bytes(),
+                }
+                };
+                let path = session_temp_path(&std::env::temp_dir().join("textlume-encoding")).with_extension("vcf");
+                let file_path = path.to_string_lossy().into_owned();
+                let original = fixture(content);
+                fs::write(&path, &original).unwrap();
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                let opened = open_file(file_path.clone()).unwrap();
+                assert_eq!(opened.content, content);
+                assert_eq!(opened.encoding, encoding);
+                assert_eq!(opened.line_ending, line_ending);
+                assert_eq!(opened.language_id, "vcard");
+
+                let save = |content: String| {
+                    save_file(SavePayload {
+                        path: file_path.clone(),
+                        content,
+                        encoding: opened.encoding.clone(),
+                        line_ending: opened.line_ending.clone(),
+                    }).unwrap();
+                };
+                save(opened.content.clone());
+                assert_eq!(fs::read(&path).unwrap(), original);
+                assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+                let edited = opened.content.replacen("END:VCARD", "X-EDIT:Changed:verified\nEND:VCARD", 1);
+                save(edited.clone());
+                assert_eq!(fs::read(&path).unwrap(), fixture(&edited));
+                let reopened = open_file(file_path).unwrap();
+                assert_eq!(reopened.content, edited);
+                assert_eq!(reopened.language_id, "vcard");
+                assert_eq!(reopened.encoding, encoding);
+                assert_eq!(reopened.line_ending, line_ending);
+                fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_byte_order_keeps_unicode_units_with_newline_byte_values() {
+        let input = "\u{0D00}\u{010A}😀\r\n";
+        assert_eq!(encode_content(input, "utf-16le-bom").unwrap(),
+            b"\xFF\xFE\x00\x0D\x0A\x01\x3D\xD8\x00\xDE\x0D\x00\x0A\x00");
+        assert_eq!(encode_content(input, "utf-16be-bom").unwrap(),
+            b"\xFE\xFF\x0D\x00\x01\x0A\xD8\x3D\xDE\x00\x00\x0D\x00\x0A");
+        assert_eq!(detect_line_ending("\u{0D00}\u{010A}"), "LF");
+    }
+
+    #[test]
+    fn rejects_unrepresentable_text_before_touching_the_file() {
+        let path = session_temp_path(&std::env::temp_dir().join("textlume-gbk"));
+        let original = b"FN:\xD5\xC5\xC8\xFD\r\n";
+        fs::write(&path, original).unwrap();
+        let result = save_file(SavePayload {
+            path: path.to_string_lossy().into_owned(),
+            content: "FN:张三 😀\n".to_owned(),
+            encoding: "gbk".to_owned(),
+            line_ending: "CRLF".to_owned(),
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

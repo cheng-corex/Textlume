@@ -1,15 +1,32 @@
 export type DocumentId = string;
 
-export type TextEncoding =
-  | "utf-8"
-  | "utf-8-bom"
-  | "utf-16le"
-  | "utf-16be"
-  | "gbk"
-  | "latin1"
-  | "unknown";
+export const textEncodings = [
+  "utf-8", "utf-8-bom", "utf-16le-bom", "utf-16be-bom",
+  "utf-16le-no-bom", "utf-16be-no-bom", "gbk", "latin1",
+] as const;
+
+export type TextEncoding = (typeof textEncodings)[number] | "unknown";
 
 export type LineEnding = "LF" | "CRLF" | "CR";
+
+export function restoredTextFormat(
+  savedEncoding?: string,
+  savedLineEnding?: string,
+  disk?: { encoding: TextEncoding; lineEnding: LineEnding },
+): { encoding: TextEncoding; lineEnding: LineEnding } {
+  const legacyUtf16 = savedEncoding === "utf-16le" ? "utf-16le-bom"
+    : savedEncoding === "utf-16be" ? "utf-16be-bom" : undefined;
+  const encoding = legacyUtf16
+    ?? textEncodings.find((candidate) => candidate === savedEncoding) ?? disk?.encoding ?? "utf-8";
+  const lineEnding = savedLineEnding === "LF" || savedLineEnding === "CRLF" || savedLineEnding === "CR"
+    ? savedLineEnding : disk?.lineEnding ?? "LF";
+
+  // Old UTF-16 reads treated the zero byte between CR and LF as a separator.
+  if (legacyUtf16 && lineEnding === "CR" && disk?.encoding === encoding && disk.lineEnding === "CRLF") {
+    return { encoding, lineEnding: "CRLF" };
+  }
+  return { encoding, lineEnding };
+}
 
 export type DocumentMode =
   | "normal-edit"

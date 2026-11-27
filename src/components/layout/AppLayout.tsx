@@ -31,8 +31,9 @@ import { getSelectedPath } from "../../stores/fileTreeStore";
 import type { TreeNode } from "../../stores/fileTreeStore";
 import { listDirectory, openFile, addRecentFile, createFile, createDirectory, deleteFileOrDir, renameFile, revealInExplorer, moveFileOrDir, copyFileOrDir } from "../../lib/ipc";
 import { detectLanguage } from "../../core/documents/documentManager";
+import { vcard } from "../../core/languages/vcard";
 import * as textTools from "../../core/textTools";
-import type { LineEnding, OpenDocument, TextEncoding } from "../../core/documents/documentTypes";
+import { textEncodings, type LineEnding, type OpenDocument } from "../../core/documents/documentTypes";
 import FileIcon, { FolderIcon, extToLang } from "../FileIcon";
 import { useContextMenu } from "../ContextMenu";
 import type { ContextMenuItem } from "../ContextMenu";
@@ -42,6 +43,8 @@ import SettingsModal from "../SettingsModal";
 const normPath = (p: string) => p.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").toLowerCase();
 // Track files being opened to prevent duplicate tabs from rapid clicks (race condition guard)
 const openingPaths = new Set<string>();
+const languages = ["plaintext","javascript","typescript","jsx","tsx","html","css","python","rust","json","markdown","xml","sql","yaml","vcard","go","java","c","cpp"];
+const languageLabel = (id: string) => id === "vcard" ? "VCF / vCard" : id;
 // File clipboard for copy/paste in file tree
 let clipboardPath: string | null = null;
 let clipboardIsCut: boolean = false;
@@ -154,7 +157,7 @@ export default function AppLayout({ onNewFile, onOpenFile, onSaveFile, onOpenRec
                   ...closed,
                   path: file.path,
                   content: file.content,
-                  encoding: file.encoding as TextEncoding,
+                  encoding: file.encoding,
                   lineEnding: file.lineEnding as LineEnding,
                   languageId: file.languageId || closed.languageId,
                   fileSize: file.fileSize,
@@ -287,9 +290,6 @@ function TitleBar({ onNewFile, onOpenFile, onSaveFile, onOpenRecent, recentFiles
     return () => document.removeEventListener("mousedown", h);
   }, []);
 
-  const langs = ["plaintext","javascript","typescript","jsx","tsx","html","css","python","rust","json","markdown","xml","sql","yaml","go","java","c","cpp"];
-  const encs = ["utf-8","utf-8-bom","utf-16le","utf-16be","gbk","latin1"];
-
   const runTool = (fn: (docId: string) => void) => {
     if (activeDocId) { fn(activeDocId); setMenuOpen(null); }
   };
@@ -325,8 +325,8 @@ function TitleBar({ onNewFile, onOpenFile, onSaveFile, onOpenRecent, recentFiles
                 { label: "侧边栏", onClick: () => { toggleSidebar(); setMenuOpen(null); } },
                 { sep: "主题" },
                 ...themes.map((t) => ({ label: t.label, checked: theme === t.id, onClick: () => { setTheme(t.id); setMenuOpen(null); } })),
-              ] : key === "encoding" ? encs.map((e) => ({ label: e, checked: activeDoc?.encoding === e, onClick: () => { if (activeDocId) { setEnc(activeDocId, e as any); setMenuOpen(null); } } })) :
-                key === "language" ? langs.map((l) => ({ label: l, checked: activeDoc?.languageId === l, onClick: () => { if (activeDocId) { setLang(activeDocId, l); setMenuOpen(null); } } })) :
+              ] : key === "encoding" ? textEncodings.map((e) => ({ label: e, checked: activeDoc?.encoding === e, onClick: () => { if (activeDocId) { setEnc(activeDocId, e); setMenuOpen(null); } } })) :
+                key === "language" ? languages.map((l) => ({ label: languageLabel(l), checked: activeDoc?.languageId === l, onClick: () => { if (activeDocId) { setLang(activeDocId, l); setMenuOpen(null); } } })) :
                 // Tools menu
                 [
                   { label: "大写", sep: "大小写转换", onClick: () => runTool(textTools.toUpperCase) },
@@ -1070,6 +1070,14 @@ function TN({ node, depth, expanded, gl, onToggle, refreshDir }: { node: any; de
     if (!renamingId || !renameVal.trim()) { setRenamingId(null); return; }
     try {
       const newPath = await renameFile(node.path, renameVal.trim());
+      if (!node.is_dir) {
+        const store = useDocumentStore.getState();
+        const previousPath = normPath(node.path);
+        const openDocument = [...store.documents.values()].find(
+          (doc) => doc.path && normPath(doc.path) === previousPath,
+        );
+        if (openDocument) store.updateDocumentPath(openDocument.id, newPath);
+      }
       const sepIdx = Math.max(newPath.lastIndexOf("\\"), newPath.lastIndexOf("/"));
       const parentDir = sepIdx > 0 ? newPath.substring(0, sepIdx) : "";
       if (parentDir) { await refreshDir(parentDir); }
@@ -1510,12 +1518,17 @@ function SymbolPanel({ doc, onClose }: { doc: OpenDocument; onClose: () => void 
   );
 }
 
-const langMap: Record<string, () => any> = {
+const langMap: Record<string, () => Extension> = {
   javascript: () => javascript(), jsx: () => javascript({ jsx: true }),
   typescript: () => javascript({ typescript: true }), tsx: () => javascript({ jsx: true, typescript: true }),
   html: () => html(), css: () => css(), python: () => python(), rust: () => rust(),
   json: () => json(), markdown: () => markdown(), xml: () => xml(), sql: () => sql(), yaml: () => yaml(),
+  vcard: () => vcard,
 };
+
+function editorLanguage(languageId: string, large: boolean): Extension {
+  return (!large || languageId === "vcard") ? (langMap[languageId]?.() ?? []) : [];
+}
 
 function EditorInstance({ docId, onContextMenu }: { docId: string; onContextMenu?: (e: MouseEvent) => void }) {
   const editorRef = useRef<HTMLDivElement>(null);
@@ -1531,6 +1544,9 @@ function EditorInstance({ docId, onContextMenu }: { docId: string; onContextMenu
   const theme = useUIStore((s) => s.theme);
   const isLight = theme === "light-plus";
   const themeComp = useRef(new Compartment());
+  const languageComp = useRef(new Compartment());
+  const languageId = doc?.languageId;
+  const large = doc?.mode === "large-edit" || doc?.mode === "large-readonly";
 
   // Use ref so the listener always calls the latest handler without re-subscribing
   const ctxRef = useRef(onContextMenu);
@@ -1548,8 +1564,6 @@ function EditorInstance({ docId, onContextMenu }: { docId: string; onContextMenu
 
   useEffect(() => {
     if (!editorRef.current || !doc) return;
-    const lang = langMap[doc.languageId];
-    const large = doc.mode === "large-edit" || doc.mode === "large-readonly";
     const savedSelection = useUIStore.getState().selectionPositions[docId];
     const clampPosition = (position: number) => Math.max(0, Math.min(position, doc.content.length));
     const initialSelection = savedSelection ? {
@@ -1604,7 +1618,8 @@ function EditorInstance({ docId, onContextMenu }: { docId: string; onContextMenu
             setScrollPos(docId, upd.view.scrollDOM.scrollTop);
           }
         }),
-        themeComp.current.of(isLight ? lightEditorTheme : oneDark), ...(large ? [] : [lang?.() ?? []]).flat(),
+        themeComp.current.of(isLight ? lightEditorTheme : oneDark),
+        languageComp.current.of(editorLanguage(doc.languageId, large)),
         EditorView.editable.of(doc.mode !== "large-readonly" && !doc.isReadonly), placeholder(""),
         EditorView.theme({
           "&": { backgroundColor: "var(--bg-primary)" },
@@ -1640,6 +1655,12 @@ function EditorInstance({ docId, onContextMenu }: { docId: string; onContextMenu
       viewRef.current = null;
     };
   }, [docId, settings, setCursorPos, setSelectionPos, setScrollPos, updateContent]);
+
+  useEffect(() => {
+    if (languageId === undefined) return;
+    const view = viewRef.current;
+    if (view) view.dispatch({ effects: languageComp.current.reconfigure(editorLanguage(languageId, large)) });
+  }, [languageId, large]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -1848,8 +1869,6 @@ function StatusBarComp() {
     if (openPicker) { document.addEventListener("mousedown", h); return () => document.removeEventListener("mousedown", h); }
   }, [openPicker]);
 
-  const langs = ["plaintext","javascript","typescript","jsx","tsx","html","css","python","rust","json","markdown","xml","sql","yaml","go","java","c","cpp"];
-  const encs = ["utf-8","utf-8-bom","utf-16le","utf-16be","gbk","latin1"];
   const lineEndings = ["LF","CRLF","CR"];
 
   const pickerBtn = (label: string, key: string) => (
@@ -1863,19 +1882,22 @@ function StatusBarComp() {
         <div
           className="absolute bottom-full left-0 mb-1 py-1 min-w-[100px] shadow-lg rounded z-50"
           style={{ backgroundColor: "var(--bg-surface)", border: "1px solid var(--border)" }}>
-          {(key === "lang" ? langs : key === "enc" ? encs : lineEndings).map((v) => (
+          {(key === "lang" ? languages : key === "enc" ? textEncodings : lineEndings).map((v) => (
             <button key={v}
               onClick={() => {
                 if (activeId) {
                   if (key === "lang") setLang(activeId, v);
-                  else if (key === "enc") setEnc(activeId, v as any);
+                  else if (key === "enc") {
+                    const encoding = textEncodings.find((choice) => choice === v);
+                    if (encoding) setEnc(activeId, encoding);
+                  }
                   else setLineEnding(activeId, v as any);
                 }
                 setOpenPicker(null);
               }}
               className="w-full text-left px-3 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
               style={{ color: "var(--text-secondary)" }}
-            >{v}</button>
+            >{key === "lang" ? languageLabel(v) : v}</button>
           ))}
         </div>
       )}
@@ -1893,7 +1915,7 @@ function StatusBarComp() {
           <span className="opacity-50">|</span>
           {pickerBtn(activeDoc.encoding.toUpperCase(), "enc")}
           {pickerBtn(activeDoc.lineEnding, "le")}
-          {pickerBtn(activeDoc.languageId, "lang")}
+          {pickerBtn(languageLabel(activeDoc.languageId), "lang")}
         </>) : <span>就绪</span>}
       </div>
       <div><span style={{ opacity: 0.6 }}>Textlume v0.1.0</span></div>

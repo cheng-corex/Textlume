@@ -1,6 +1,6 @@
 import { X } from "lucide-react";
 import { useSettingsStore } from "../stores/settingsStore";
-import type { TextEncoding, LineEnding } from "../core/documents/documentTypes";
+import { restoredTextFormat, textEncodings, type TextEncoding, type LineEnding } from "../core/documents/documentTypes";
 
 interface Props {
   open: boolean;
@@ -62,12 +62,12 @@ export default function SettingsModal({ open, onClose }: Props) {
           <Section title="文件">
             <Row label="默认编码">
               <select
-                value={settings.defaultEncoding}
+                value={restoredTextFormat(settings.defaultEncoding).encoding}
                 onChange={(e) => update({ defaultEncoding: e.target.value as TextEncoding })}
                 className="px-2 py-1 text-[13px] border rounded"
                 style={{ backgroundColor: "var(--input-bg)", color: "var(--text-primary)", borderColor: "var(--input-border)" }}
               >
-                {["utf-8", "utf-8-bom", "utf-16le", "utf-16be", "gbk", "latin1"].map((e) => (
+                {textEncodings.map((e) => (
                   <option key={e} value={e}>{e.toUpperCase()}</option>
                 ))}
               </select>

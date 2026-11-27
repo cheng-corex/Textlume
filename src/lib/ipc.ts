@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { LineEnding, TextEncoding } from "../core/documents/documentTypes";
 
 export interface FileInfo {
   content: string;
   path: string;
-  encoding: string;
-  lineEnding: string;
+  encoding: TextEncoding;
+  lineEnding: LineEnding;
   fileSize: number;
   languageId: string;
   lastModifiedAt: number;
@@ -20,8 +21,8 @@ export interface FileMetadata {
 export interface SavePayload {
   path: string;
   content: string;
-  encoding: string;
-  lineEnding: string;
+  encoding: TextEncoding;
+  lineEnding: LineEnding;
 }
 
 export async function openFile(path: string): Promise<FileInfo> {

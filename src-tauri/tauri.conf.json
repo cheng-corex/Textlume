@@ -35,14 +35,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "fileAssociations": [
-      {
-        "ext": ["txt", "md", "markdown", "log", "csv", "json"],
-        "name": "TextlumeText",
-        "description": "Textlume text document",
-        "mimeType": "text/plain",
-        "role": "Editor"
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/open-with.nsh"
       }
-    ]
+    }
   }
 }

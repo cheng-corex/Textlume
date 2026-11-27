@@ -43,7 +43,9 @@ export function createUntitledDocument(): OpenDocument {
 }
 
 export function detectLanguage(fileName: string): string {
-  const ext = fileName.split(".").pop()?.toLowerCase();
+  const baseName = fileName.split(/[\\/]/).pop() ?? "";
+  const ext = baseName.split(".").pop()?.toLowerCase();
+  if (ext === "vcf") return baseName.lastIndexOf(".") > 0 ? "vcard" : "plaintext";
   const langMap: Record<string, string> = {
     js: "javascript",
     jsx: "jsx",
@@ -86,4 +88,12 @@ export function detectLanguage(fileName: string): string {
     patch: "diff",
   };
   return langMap[ext ?? ""] ?? "plaintext";
+}
+
+export function restoredLanguageId(fileName?: string, savedLanguage?: string): string | undefined {
+  // Older Textlume versions persisted VCF documents as plaintext.
+  if ((!savedLanguage || savedLanguage === "plaintext") && fileName && detectLanguage(fileName) === "vcard") {
+    return "vcard";
+  }
+  return savedLanguage;
 }

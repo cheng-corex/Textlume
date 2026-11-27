@@ -5,8 +5,8 @@ import { setCloseRequestHandler, useDocumentStore } from "./stores/documentStore
 import { useUIStore } from "./stores/uiStore";
 import { useFileTreeStore } from "./stores/fileTreeStore";
 import { openFile, getFileMetadata, saveFile, listDirectory, saveRecoveryDraft, listRecoveryDrafts, clearRecoveryDraft, addRecentFile, getRecentFiles, drainPendingFiles, getStartupFiles, saveSessionFiles, getSessionFiles, type FileInfo, type FileMetadata } from "./lib/ipc";
-import { detectLanguage, nextUntitledTitle, reserveUntitledTitle, untitledTitleFromDocumentId } from "./core/documents/documentManager";
-import type { OpenDocument, TextEncoding, LineEnding } from "./core/documents/documentTypes";
+import { detectLanguage, nextUntitledTitle, reserveUntitledTitle, restoredLanguageId, untitledTitleFromDocumentId } from "./core/documents/documentManager";
+import { restoredTextFormat, type OpenDocument } from "./core/documents/documentTypes";
 import AppLayout from "./components/layout/AppLayout";
 
 // Track files being opened to prevent duplicate tabs from rapid clicks
@@ -70,8 +70,8 @@ export default function App() {
           path: fileInfo.path,
           title: fileInfo.path.split("\\").pop()?.split("/").pop() ?? "未知文件",
           content: fileInfo.content,
-          encoding: (fileInfo.encoding as TextEncoding) ?? "utf-8",
-          lineEnding: (fileInfo.lineEnding as LineEnding) ?? "LF",
+          encoding: fileInfo.encoding,
+          lineEnding: fileInfo.lineEnding,
           languageId: fileInfo.languageId || detectLanguage(fileInfo.path),
           mode: fileInfo.fileSize > 100_000_000 ? "large-readonly" : fileInfo.fileSize > 10_000_000 ? "large-edit" : "normal-edit",
           isDirty: false, isReadonly: fileInfo.isReadonly, isUntitled: false,
@@ -91,7 +91,7 @@ export default function App() {
         multiple: false,
         filters: [
           { name: "所有文件", extensions: ["*"] },
-          { name: "文本文件", extensions: ["txt", "md", "csv", "log"] },
+          { name: "文本文件", extensions: ["txt", "md", "csv", "log", "vcf"] },
           { name: "代码文件", extensions: ["js", "ts", "jsx", "tsx", "py", "rs", "go", "java", "c", "cpp", "css", "html"] },
         ],
       });
@@ -108,6 +108,7 @@ export default function App() {
   const saveDocument = useCallback(async (documentId: string): Promise<boolean> => {
     const doc = useDocumentStore.getState().documents.get(documentId);
     if (!doc) return false;
+    if (doc.path && !doc.isUntitled && !doc.isDirty) return true;
     try {
       if (doc.isUntitled || !doc.path) {
         const folderRoot = useFileTreeStore.getState().root;
@@ -141,7 +142,11 @@ export default function App() {
       setCompareChange((pending) => pending?.docId === documentId ? null : pending);
       setFileStatusChange((pending) => pending?.docId === documentId ? null : pending);
       return true;
-    } catch (e) { console.error("保存失败:", e); setStatusMessage("保存失败"); return false; }
+    } catch (e) {
+      console.error("保存失败:", e);
+      setStatusMessage(typeof e === "string" ? e : "保存失败");
+      return false;
+    }
   }, [markSaved, setStatusMessage]);
 
   const handleSaveFile = useCallback(async () => {
@@ -156,8 +161,8 @@ export default function App() {
       const file = await openFile(doc.path);
       reloadDocument(doc.id, {
         content: file.content,
-        encoding: (file.encoding as TextEncoding) ?? doc.encoding,
-        lineEnding: (file.lineEnding as LineEnding) ?? doc.lineEnding,
+        encoding: file.encoding,
+        lineEnding: file.lineEnding,
         languageId: file.languageId || doc.languageId,
         fileSize: file.fileSize,
         lastModifiedAt: file.lastModifiedAt,
@@ -512,9 +517,16 @@ export default function App() {
           const id = findExistingDoc(file.path);
           if (!id) continue;
           const store = useDocumentStore.getState();
-          if (file.encoding) store.setEncoding(id, file.encoding as TextEncoding, false);
-          if (file.line_ending) store.setLineEnding(id, file.line_ending as LineEnding, false);
-          if (file.language_id) store.setLanguage(id, file.language_id);
+          const disk = store.documents.get(id);
+          // UTF-16 metadata from disk takes precedence over old session snapshots.
+          // Pending format changes are restored with the draft below.
+          if (!disk?.encoding.startsWith("utf-16")) {
+            const format = restoredTextFormat(file.encoding, file.line_ending, disk);
+            store.setEncoding(id, format.encoding, false);
+            store.setLineEnding(id, format.lineEnding, false);
+          }
+          const language = restoredLanguageId(file.path, file.language_id);
+          if (language) store.setLanguage(id, language);
           if (file.pinned) store.togglePinned(id);
           if (file.cursor) useUIStore.getState().setCursorPosition(id, file.cursor.line, file.cursor.col);
           if (file.selection) useUIStore.getState().setSelectionPosition(id, file.selection.anchor, file.selection.head);
@@ -541,14 +553,19 @@ export default function App() {
         let restoredActiveId: string | null = null;
         const restoredPositions: Array<{ id: string; order: number }> = [];
         for (const d of drafts) {
+          const language = restoredLanguageId(d.path ?? d.title, d.language_id);
           const existingId = d.path ? findExistingDoc(d.path) : null;
+          const store = useDocumentStore.getState();
+          const disk = existingId ? store.documents.get(existingId)
+            : d.path && d.line_ending === "CR" && (d.encoding === "utf-16le" || d.encoding === "utf-16be")
+              ? await openFile(d.path).catch(() => undefined) : undefined;
+          const format = restoredTextFormat(d.encoding, d.line_ending, disk);
           if (existingId) {
-            const store = useDocumentStore.getState();
             store.updateContent(existingId, d.content);
             if (d.title !== undefined) store.setTitle(existingId, d.title);
-            store.setEncoding(existingId, (d.encoding as TextEncoding) ?? "utf-8", false);
-            store.setLineEnding(existingId, (d.line_ending as LineEnding) ?? "LF", false);
-            if (d.language_id) store.setLanguage(existingId, d.language_id);
+            store.setEncoding(existingId, format.encoding, false);
+            store.setLineEnding(existingId, format.lineEnding, false);
+            if (language) store.setLanguage(existingId, language);
             if (existingId !== d.id) {
               const current = useDocumentStore.getState().documents.get(existingId);
               await saveRecoveryDraft({
@@ -556,9 +573,9 @@ export default function App() {
                 path: d.path,
                 title: d.title ?? current?.title,
                 content: d.content,
-                encoding: (d.encoding as TextEncoding) ?? "utf-8",
-                line_ending: (d.line_ending as LineEnding) ?? "LF",
-                language_id: d.language_id || current?.languageId || "plaintext",
+                encoding: format.encoding,
+                line_ending: format.lineEnding,
+                language_id: language || current?.languageId || "plaintext",
                 saved_at: d.saved_at,
                 tab_order: d.tab_order,
                 is_active: d.is_active,
@@ -576,9 +593,8 @@ export default function App() {
             const doc: OpenDocument = {
               id: d.id, path: d.path,
               title: restoredTitle,
-              content: d.content, encoding: (d.encoding as TextEncoding) ?? "utf-8",
-              lineEnding: (d.line_ending as LineEnding) ?? "LF",
-              languageId: d.language_id || "plaintext", mode: "normal-edit",
+              content: d.content, ...format,
+              languageId: language || "plaintext", mode: "normal-edit",
               isDirty: true, isReadonly: false, isUntitled: !d.path, lastSavedAt: d.saved_at,
             };
             useDocumentStore.getState().openDocument(doc);

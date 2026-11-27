@@ -1,9 +1,12 @@
+import { detectLanguage } from "../core/documents/documentManager";
+
 type IconSize = "sm" | "md";
 
 interface Props { languageId: string; size?: IconSize }
 
 // Distinctive SVG icon paths for each language type
 const ICON = {
+  contact:    { path: "M1 3h14v10H1z", doc: null, decor: "M7 6.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0ZM3 11a2.5 2.5 0 0 1 5 0m2-4h3m-3 3h3" },
   // Generic file icons by category
   document:   { path: "M2 1h5.5L12 5.5V14a1 1 0 01-1 1H2a1 1 0 01-1-1V2a1 1 0 011-1z", doc: "M12 5.5H6.5V1", decor: null },
   code:       { path: "M2 1h5.5L12 5.5V14a1 1 0 01-1 1H2a1 1 0 01-1-1V2a1 1 0 011-1z", doc: "M12 5.5H6.5V1", decor: "M5.5 8.5l-2 2 2 2M10.5 8.5l2 2-2 2" },
@@ -27,6 +30,7 @@ const COLORS: Record<string, string> = {
   yaml: "#6aad5c", go: "#00add8", java: "#b07219", c: "#a8b9cc",
   cpp: "#00599c", csharp: "#953dac", shell: "#4eaa25",
   plaintext: "#969696", log: "#78909c", csv: "#43a047", diff: "#78909c",
+  vcard: "var(--accent)",
   php: "#777bb4", ruby: "#cc342d", kotlin: "#7f52ff", swift: "#fe5e2f",
   dockerfile: "#2496ed", powershell: "#5391fe", dotenv: "#f9a825",
 };
@@ -40,11 +44,13 @@ const ICON_MAP: Record<string, keyof typeof ICON> = {
   c: "gear", cpp: "gear", csharp: "window",
   shell: "terminal", powershell: "terminal", plaintext: "document",
   log: "document", csv: "document", diff: "diff",
+  vcard: "contact",
   php: "window", ruby: "gem", kotlin: "window",
   swift: "window", dockerfile: "window", dotenv: "document",
 };
 
 function extToLang(name: string): string {
+  if (detectLanguage(name) === "vcard") return "vcard";
   const e = name.split(".").pop()?.toLowerCase();
   const m: Record<string, string> = {
     js: "javascript", jsx: "jsx", ts: "typescript", tsx: "tsx",
